@@ -102,7 +102,7 @@ static bool cell_hl[PROG_MENU_MAX_CELLS];
 
 /* calculator menu objects */
 static const char *const cm_label[CALC_MENU_CELLS] = {"DEL", "(",  ")",   "SQ", "X^Y",
-                                                      "PI",  "%",  "+/-", "AC", "EXIT"};
+                                                      "PI",  "%",  "+/-", "X=", "%?"};
 static lv_obj_t *cm_cell[CALC_MENU_CELLS];
 static bool cm_sel[CALC_MENU_CELLS];
 

@@ -24,6 +24,8 @@
 #define KEY_OPEN 25
 #define KEY_CLOSE 26
 #define KEY_BS 27
+#define KEY_VAR 28
+#define KEY_DIFF 29
 
 #define CAP 96
 #define MAX_PAREN 2
@@ -36,7 +38,9 @@
  *  digits, '.', '+', '-', '*', '/' (binary operators),
  *  'N' unary minus, 'P' pi, '%' percent,
  *  '(' ')' ordinary parentheses,
- *  'R' "sqrt(" and 'r' its closing, 'W' "^(" and 'w' its closing.
+ *  'R' "sqrt(" and 'r' its closing, 'W' "^(" and 'w' its closing,
+ *  'X' the unknown of an equation, 'E' the equals sign of an equation,
+ *  'D' the percent difference operator (lowest precedence).
  */
 
 static K_MUTEX_DEFINE(calc_lock);
@@ -45,6 +49,8 @@ static char buf[CAP];
 static int len;
 static bool done;
 static bool full;
+static bool res_eq; /* the fixed result is the solution of an equation (text starts with X=) */
+static double xval; /* value of the unknown while an equation is sampled */
 static bool err;
 static double res_val;
 static char res_txt[32];
@@ -57,9 +63,9 @@ static bool menu_open;
 static int menu_sel;
 static uint32_t menu_ts;
 
-/* Menu cells: sqrt, power, pi, percent, +/-, (, ), backspace, AC, exit (0 = exit). */
+/* Menu cells: backspace, (, ), sqrt, power, pi, percent, +/-, X= (unknown), %? (difference). */
 static const uint8_t menu_code[CALC_MENU_CELLS] = {KEY_BS,   KEY_OPEN, KEY_CLOSE, KEY_SQRT, KEY_POW,
-                                                   KEY_PI,   KEY_PCT,  KEY_SIGN,  KEY_CLR,  0};
+                                                   KEY_PI,   KEY_PCT,  KEY_SIGN,  KEY_VAR,  KEY_DIFF};
 
 __weak bool calc_layout_fits(const char *disp) {
     (void)disp;
@@ -71,7 +77,7 @@ __weak bool calc_result_fits(const char *res) {
     return true;
 }
 
-enum cat { C_NONE, C_NUM, C_PI, C_PCT, C_OP, C_NEG, C_OPEN, C_CP, C_CR, C_CW };
+enum cat { C_NONE, C_NUM, C_PI, C_PCT, C_OP, C_NEG, C_OPEN, C_CP, C_CR, C_CW, C_VAR };
 
 struct ctx {
     int np;
@@ -113,6 +119,8 @@ static enum cat cat_of(void) {
         return C_CR;
     case 'w':
         return C_CW;
+    case 'X':
+        return C_VAR;
     default:
         return C_OP;
     }
@@ -219,6 +227,12 @@ static void build_disp(const char *a, int n, char *out, size_t sz) {
         case 'W':
             s = "^(";
             break;
+        case 'E':
+            s = "=";
+            break;
+        case 'D':
+            s = "%?";
+            break;
         case 'r':
         case 'w':
             s = ")";
@@ -235,7 +249,7 @@ static void build_disp(const char *a, int n, char *out, size_t sz) {
         }
         memcpy(out + o, s, l);
         o += l;
-        if (is_op(c)) {
+        if (is_op(c) || c == 'E' || c == 'D') {
             out[o++] = CALC_MARK;
         }
     }
@@ -269,6 +283,7 @@ static double parse_primary(void) {
     bool neg = false;
     bool pct = false;
     bool lit = false;
+    bool is_var = false;
     char c;
 
     g_pct = false;
@@ -353,11 +368,25 @@ static double parse_primary(void) {
         ep++;
         v = PI_VAL;
         lit = true;
+    } else if (c == 'X') {
+        /* the unknown may not stand under a root or in an exponent */
+        if (pin_root || pin_pow) {
+            perr = P_MATH;
+            return 0;
+        }
+        ep++;
+        v = xval;
+        lit = true;
+        is_var = true;
     } else {
         perr = P_SYN;
         return 0;
     }
 
+    if (is_var && ep < en && ea[ep] == '%') {
+        perr = P_SYN;
+        return 0;
+    }
     if (lit && ep < en && ea[ep] == '%') {
         if (pin_pow) {
             perr = P_SYN;
@@ -473,7 +502,7 @@ static double parse_expr(void) {
     return v;
 }
 
-static int evaluate(const char *a, int n, double *out) {
+static int evaluate_plain(const char *a, int n, double *out) {
     ea = a;
     en = n;
     ep = 0;
@@ -492,6 +521,106 @@ static int evaluate(const char *a, int n, double *out) {
     }
     *out = v;
     return P_OK;
+}
+
+static bool has_in(const char *a, int n, char c) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] == c) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int index_of(const char *a, int n, char c) {
+    for (int i = 0; i < n; i++) {
+        if (a[i] == c) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/* Linear equation with one unknown: the difference of the two sides is sampled at
+ * X = 0, 1 and 2; it must be a straight line with a slope. */
+static int solve_eq(const char *a, int n, double *out) {
+    int e = index_of(a, n, 'E');
+    int ln = e;
+    int rn = n - e - 1;
+    double f[3];
+
+    if (ln <= 0 || rn <= 0) {
+        return P_INC;
+    }
+    for (int i = 0; i < 3; i++) {
+        double l;
+        double r;
+        xval = (double)i;
+        int rc = evaluate_plain(a, ln, &l);
+        if (rc != P_OK) {
+            return rc;
+        }
+        rc = evaluate_plain(a + e + 1, rn, &r);
+        if (rc != P_OK) {
+            return rc;
+        }
+        f[i] = l - r;
+    }
+    double mag = 1.0 + fabs(f[0]) + fabs(f[1]) + fabs(f[2]);
+    if (fabs(f[2] - 2.0 * f[1] + f[0]) > 1.0e-9 * mag) {
+        return P_MATH; /* not linear */
+    }
+    double slope = f[1] - f[0];
+    if (fabs(slope) < 1.0e-12 * mag) {
+        return P_MATH; /* no single solution */
+    }
+    double x = -f[0] / slope;
+    if (bad(x)) {
+        return P_MATH;
+    }
+    *out = x;
+    return P_OK;
+}
+
+/* A %? B = (B - A) / A * 100, both sides are complete expressions. */
+static int eval_diff(const char *a, int n, double *out) {
+    int d = index_of(a, n, 'D');
+    double va;
+    double vb;
+
+    if (d <= 0 || d >= n - 1) {
+        return P_INC;
+    }
+    int rc = evaluate_plain(a, d, &va);
+    if (rc != P_OK) {
+        return rc;
+    }
+    rc = evaluate_plain(a + d + 1, n - d - 1, &vb);
+    if (rc != P_OK) {
+        return rc;
+    }
+    if (va == 0) {
+        return P_MATH;
+    }
+    double r = (vb - va) / va * 100.0;
+    if (bad(r)) {
+        return P_MATH;
+    }
+    *out = r;
+    return P_OK;
+}
+
+static int evaluate(const char *a, int n, double *out) {
+    if (has_in(a, n, 'E')) {
+        return solve_eq(a, n, out);
+    }
+    if (has_in(a, n, 'D')) {
+        return eval_diff(a, n, out);
+    }
+    if (has_in(a, n, 'X')) {
+        return P_INC; /* an unknown without an equation */
+    }
+    return evaluate_plain(a, n, out);
 }
 
 static bool format_value(double x, char *out, size_t n) {
@@ -547,6 +676,22 @@ static bool format_value(double x, char *out, size_t n) {
     return true;
 }
 
+/* Result text: plain value, X=value for an equation, +/-value% for a difference. */
+static bool format_result(const char *a, int n, double v, char *t, size_t tn) {
+    char b[32];
+    if (!format_value(v, b, sizeof(b))) {
+        return false;
+    }
+    if (has_in(a, n, 'E')) {
+        snprintf(t, tn, "X=%s", b);
+    } else if (has_in(a, n, 'D')) {
+        snprintf(t, tn, "%s%s%%", b[0] == '-' ? "" : "+", b);
+    } else {
+        snprintf(t, tn, "%s", b);
+    }
+    return true;
+}
+
 /* Closes open sqrt / power templates (innermost first). */
 static int auto_close(char *a, int n) {
     char st[CAP];
@@ -572,7 +717,8 @@ static int prep(char *tmp, bool strip) {
     int n = len;
     memcpy(tmp, buf, n);
     if (strip) {
-        while (n > 0 && (is_op(tmp[n - 1]) || tmp[n - 1] == 'N')) {
+        while (n > 0 && (is_op(tmp[n - 1]) || tmp[n - 1] == 'N' || tmp[n - 1] == 'D' ||
+                         tmp[n - 1] == 'E')) {
             n--;
         }
     }
@@ -583,11 +729,15 @@ static bool final_calc(const char *a, int n, double *v, char *t, size_t tn) {
     if (evaluate(a, n, v) != P_OK) {
         return false;
     }
-    if (!format_value(*v, t, tn)) {
+    if (!format_result(a, n, *v, t, tn)) {
         return false;
     }
     char w[40];
-    snprintf(w, sizeof(w), "=%s", t);
+    if (has_in(a, n, 'E')) {
+        snprintf(w, sizeof(w), "%s", t);
+    } else {
+        snprintf(w, sizeof(w), "=%s", t);
+    }
     return calc_result_fits(w);
 }
 
@@ -600,7 +750,8 @@ static void calc_interm(void) {
     int n = prep(tmp, false);
     double v;
     char t[32];
-    if (evaluate(tmp, n, &v) == P_OK && format_value(v, t, sizeof(t)) && calc_result_fits(t)) {
+    if (evaluate(tmp, n, &v) == P_OK && format_result(tmp, n, v, t, sizeof(t)) &&
+        calc_result_fits(t)) {
         snprintf(interm, sizeof(interm), "%s", t);
     } else {
         snprintf(interm, sizeof(interm), "-");
@@ -636,6 +787,7 @@ static void reset_all(void) {
     done = false;
     full = false;
     err = false;
+    res_eq = false;
     res_val = 0;
     res_txt[0] = '\0';
 }
@@ -682,6 +834,7 @@ static void press_digit(int d) {
     case C_PCT:
     case C_CP:
     case C_CW:
+    case C_VAR:
         return;
     default:
         put(ch);
@@ -723,6 +876,13 @@ static void press_op(char o) {
     if (done) {
         load_value(res_val);
     }
+    if (len > 0 && (buf[len - 1] == 'E' || buf[len - 1] == 'D')) {
+        /* after = or %? only a minus sign (negative number) is meaningful */
+        if (o == '-') {
+            put('N');
+        }
+        return;
+    }
     switch (cat_of()) {
     case C_NONE:
     case C_OPEN:
@@ -742,8 +902,29 @@ static void press_op(char o) {
     }
 }
 
+static bool has_atom(char c) {
+    return has_in(buf, len, c);
+}
+
 static void press_eq(void) {
     if (err || done || len == 0) {
+        return;
+    }
+    if (has_atom('X') && !has_atom('E') && !has_atom('D')) {
+        /* first press with an unknown: it only puts the equals sign between the sides */
+        struct ctx x;
+        scan(&x);
+        if (x.top != 0) {
+            return;
+        }
+        while (len > 0 && (is_op(buf[len - 1]) || buf[len - 1] == 'N')) {
+            len--;
+        }
+        strip_dot();
+        if (len == 0) {
+            return;
+        }
+        put('E');
         return;
     }
     char tmp[CAP + 4];
@@ -757,6 +938,7 @@ static void press_eq(void) {
     memcpy(buf, tmp, n);
     len = n;
     done = true;
+    res_eq = has_in(tmp, n, 'E');
     res_val = v;
     snprintf(res_txt, sizeof(res_txt), "%s", t);
 }
@@ -959,6 +1141,58 @@ static void press_bs(void) {
     len--;
 }
 
+/* Unknown of an equation (menu cell X=). */
+static void press_var(void) {
+    if (done) {
+        new_expr();
+        put('X');
+        return;
+    }
+    if (has_atom('D')) {
+        return;
+    }
+    switch (cat_of()) {
+    case C_NONE:
+    case C_OP:
+    case C_OPEN:
+    case C_NEG:
+        put('X');
+        return;
+    default:
+        return;
+    }
+}
+
+/* Difference in percent (menu cell %?): lowest precedence, one per expression. */
+static void press_diff(void) {
+    if (done) {
+        load_value(res_val);
+    }
+    if (has_atom('D') || has_atom('E') || has_atom('X')) {
+        return;
+    }
+    struct ctx x;
+    scan(&x);
+    if (x.top != 0) {
+        return;
+    }
+    switch (cat_of()) {
+    case C_NUM:
+        strip_dot();
+        put('D');
+        return;
+    case C_PI:
+    case C_PCT:
+    case C_CP:
+    case C_CR:
+    case C_CW:
+        put('D');
+        return;
+    default:
+        return;
+    }
+}
+
 /* Runs one expression key (digits, operators and functions). */
 static void run_key(uint8_t k) {
     if (k == KEY_CLR) {
@@ -1015,6 +1249,12 @@ static void run_key(uint8_t k) {
     case KEY_BS:
         press_bs();
         break;
+    case KEY_VAR:
+        press_var();
+        break;
+    case KEY_DIFF:
+        press_diff();
+        break;
     default:
         break;
     }
@@ -1022,17 +1262,7 @@ static void run_key(uint8_t k) {
 
 /* Confirms the selected menu cell. */
 static void menu_exec(void) {
-    if (menu_sel >= CALC_MENU_CELLS - 1) {
-        menu_open = false;
-        return;
-    }
     uint8_t k = menu_code[menu_sel];
-    if (k == KEY_CLR) {
-        reset_all();
-        menu_open = false;
-        menu_sel = 0;
-        return;
-    }
     if (full && k != KEY_BS) {
         return;
     }
@@ -1104,7 +1334,7 @@ void calc_get_view(struct calc_view *v) {
     } else if (full) {
         snprintf(v->res, sizeof(v->res), "FULL");
     } else if (done) {
-        snprintf(v->res, sizeof(v->res), "=%s", res_txt);
+        snprintf(v->res, sizeof(v->res), res_eq ? "%s" : "=%s", res_txt);
     } else {
         snprintf(v->res, sizeof(v->res), "%s", interm);
     }

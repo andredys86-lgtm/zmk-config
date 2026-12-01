@@ -43,15 +43,15 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #define MOD_CLR_CELL 4
 #define MOD_BACK_CELL 5
 
-/* DELAY screen cells: 0 ONCE, 1 REPEAT, 2 OFF, 3..8 presets, 9 CUSTOM, 10 BACK, 11 custom value */
-#define DLY_CELLS 12
-#define DLY_NAMES 11
-#define DLY_CUSTOM_CELL 9
-#define DLY_BACK_CELL 10
-#define DLY_VAL_CELL 11
+/* DELAY screen cells: 0..5 presets, 6 CUSTOM, 7 saved custom value, 8 BACK */
+#define DLY_CELLS 9
+#define DLY_NAMES 9
+#define DLY_CUSTOM_CELL 6
+#define DLY_VAL_CELL 7
+#define DLY_BACK_CELL 8
 
-#define CUSTOM_MIN 100u
-#define CUSTOM_MAX 60000u
+#define CUSTOM_MIN 10u
+#define CUSTOM_MAX 10000u
 #define CUSTOM_DEFAULT 300u
 
 #define UNDO_MAX 64
@@ -70,7 +70,7 @@ static const char *const mod_names[MOD_CELLS] = {
 };
 
 static const char *const dly_names[DLY_NAMES] = {
-    "ONCE", "REPEAT", "OFF", "50", "100", "250", "500", "1000", "2000", "CUSTOM", "BACK",
+    "50", "100", "250", "500", "1000", "2000", "CUSTOM", "", "BACK",
 };
 
 static const uint16_t dly_values[6] = {50, 100, 250, 500, 1000, 2000};
@@ -101,11 +101,9 @@ static int64_t msg_until;
 static uint32_t version;
 
 /* Delay settings of the current programming session */
-static uint16_t dly_ms;      /* selected preset value */
-static bool dly_auto;        /* REPEAT: a delay follows every added command */
-static uint16_t dly_auto_ms; /* value used by REPEAT */
 static int dly_cur;
 static bool dly_edit;           /* CUSTOM value is being edited with the encoder */
+static uint32_t dly_backup;     /* custom value before editing, restored when editing is cancelled */
 static uint32_t dly_custom = CUSTOM_DEFAULT; /* saved in flash, survives reset_edit */
 
 /* Edit history, in the order things were done. U_ITEM stands for the next
@@ -239,9 +237,6 @@ static void reset_edit(void) {
     edit_len = 0;
     ucount = 0;
     mods = 0;
-    dly_ms = 50;
-    dly_auto = false;
-    dly_auto_ms = 50;
     dly_cur = 0;
     dly_edit = false;
 }
@@ -251,16 +246,13 @@ static void push_item(uint32_t code) {
     upush(U_ITEM, 0);
 }
 
-/* Adds one element. With REPEAT active a delay is added right after it. */
+/* Adds one element. */
 static bool add_element(uint32_t code) {
     if (edit_len + 1 > PROG_SEQ_MAX || ucount + 1 > UNDO_MAX) {
         set_msg(PROG_MSG_FULL);
         return false;
     }
     push_item(code);
-    if (dly_auto && edit_len < PROG_SEQ_MAX && ucount < UNDO_MAX) {
-        push_item(PROG_DELAY(dly_auto_ms));
-    }
     return true;
 }
 
@@ -277,20 +269,6 @@ static bool set_trailing_delay(uint16_t ms) {
     }
     push_item(PROG_DELAY(ms));
     return true;
-}
-
-/* Removes the delay after the last command (if the last element is a delay). */
-static void remove_trailing_delay(void) {
-    if (edit_len > 0 && PROG_IS_DELAY(edit_items[edit_len - 1])) {
-        for (int i = ucount - 1; i >= 0; i--) {
-            if (ustack[i].type == U_ITEM) {
-                memmove(&ustack[i], &ustack[i + 1], (size_t)(ucount - i - 1) * sizeof(struct undo));
-                ucount--;
-                break;
-            }
-        }
-        edit_len--;
-    }
 }
 
 /* true when the currently active modifiers were already applied to a key */
@@ -462,8 +440,15 @@ void prog_key_text(uint32_t idx, char *out, size_t n) {
 
 /* ---------- custom delay value ---------- */
 
+/* Step by value: 10 ms below 100, 50 ms from 100 to 1000, 250 ms from 1000 up. */
 static uint32_t custom_up(uint32_t v) {
-    v += (v < 10000u) ? 100u : 1000u;
+    if (v >= 1000u) {
+        v += 250u;
+    } else if (v >= 100u) {
+        v += 50u;
+    } else {
+        v += 10u;
+    }
     if (v > CUSTOM_MAX) {
         v = CUSTOM_MAX;
     }
@@ -471,10 +456,12 @@ static uint32_t custom_up(uint32_t v) {
 }
 
 static uint32_t custom_down(uint32_t v) {
-    if (v > 10000u) {
-        v -= 1000u;
+    if (v > 1000u) {
+        v -= 250u;
+    } else if (v > 100u) {
+        v -= 50u;
     } else if (v > CUSTOM_MIN) {
-        v -= 100u;
+        v -= 10u;
     }
     if (v < CUSTOM_MIN) {
         v = CUSTOM_MIN;
@@ -517,9 +504,12 @@ static int np16_set(const char *name, size_t len, settings_read_cb read_cb, void
         if (rc < 0) {
             return rc;
         }
-        if (v >= CUSTOM_MIN && v <= CUSTOM_MAX) {
-            dly_custom = v;
+        if (v < CUSTOM_MIN) {
+            v = CUSTOM_MIN;
+        } else if (v > CUSTOM_MAX) {
+            v = CUSTOM_MAX;
         }
+        dly_custom = v;
         return 0;
     }
 
@@ -891,11 +881,9 @@ static void mods_event(uint32_t ev) {
 }
 
 /* A value was chosen: it goes after the last command and the screen closes. */
-static void delay_apply_value(void) {
-    if (dly_auto) {
-        dly_auto_ms = dly_ms;
-    }
-    set_trailing_delay(dly_ms);
+static void delay_apply_value(uint16_t ms) {
+    /* a ready delay goes into the sequence at once and the DELAY screen closes */
+    set_trailing_delay(ms);
     menu_state = ST_GROUPS;
 }
 
@@ -919,41 +907,30 @@ static void delay_event(uint32_t ev, struct save_req *sr) {
     } else if (ev == EV_PREV) {
         dly_cur = (dly_cur + DLY_CELLS - 1) % DLY_CELLS;
     } else if (ev == EV_CONFIRM) {
-        if (dly_cur == 0) {
-            /* ONCE: the delay after the last command becomes the chosen value,
-             * automatic insertion stops */
-            dly_auto = false;
-            set_trailing_delay(dly_ms);
-            menu_state = ST_GROUPS;
-        } else if (dly_cur == 1) {
-            /* REPEAT: insert the delay now and after every following command */
-            dly_auto = true;
-            dly_auto_ms = dly_ms;
-            if (edit_len > 0) {
-                set_trailing_delay(dly_ms);
-            }
-            menu_state = ST_GROUPS;
-        } else if (dly_cur == 2) {
-            /* OFF: stop automatic insertion, drop the delay after the last command */
-            dly_auto = false;
-            remove_trailing_delay();
-            menu_state = ST_GROUPS;
-        } else if (dly_cur < DLY_CUSTOM_CELL) {
-            dly_ms = dly_values[dly_cur - 3];
-            delay_apply_value();
+        if (dly_cur < DLY_CUSTOM_CELL) {
+            delay_apply_value(dly_values[dly_cur]);
         } else if (dly_cur == DLY_CUSTOM_CELL) {
+            dly_backup = dly_custom;
             dly_edit = true;
             dly_cur = DLY_VAL_CELL;
         } else if (dly_cur == DLY_BACK_CELL) {
             menu_state = ST_GROUPS;
         } else {
-            dly_ms = (uint16_t)dly_custom;
-            delay_apply_value();
+            delay_apply_value((uint16_t)dly_custom);
         }
     }
 }
 
 void prog_menu_event(uint32_t ev) {
+    if (ev == EV_EXIT && menu_state == ST_DELAY && dly_edit) {
+        /* long press while editing the CUSTOM value: drop the change, stay on the DELAY screen */
+        k_mutex_lock(&prog_lock, K_FOREVER);
+        dly_custom = dly_backup;
+        dly_edit = false;
+        version++;
+        k_mutex_unlock(&prog_lock);
+        return;
+    }
     if (ev == EV_EXIT) {
         /* back to the programmable layer the menu was opened from */
         zmk_keymap_layer_to(exit_layer);
@@ -1042,7 +1019,8 @@ void prog_get_menu_view(struct prog_menu_view *v) {
         v->hl_mask = (uint32_t)(mods & 0x0F);
         build_seq(v->seq, sizeof(v->seq));
     } else if (menu_state == ST_DELAY) {
-        uint32_t hl = dly_auto ? (1u << 1) : (1u << 0);
+        uint32_t hl = 0;
+        v->rows = 3;
         v->cells = DLY_CELLS;
         v->cursor = (uint8_t)dly_cur;
         for (int i = 0; i < DLY_NAMES; i++) {
@@ -1050,11 +1028,6 @@ void prog_get_menu_view(struct prog_menu_view *v) {
         }
         snprintf(v->cell[DLY_VAL_CELL], sizeof(v->cell[DLY_VAL_CELL]), "%u",
                  (unsigned int)dly_custom);
-        for (int i = 0; i < 6; i++) {
-            if (dly_values[i] == dly_ms) {
-                hl |= (1u << (3 + i));
-            }
-        }
         if (dly_edit) {
             hl |= (1u << DLY_VAL_CELL);
         }

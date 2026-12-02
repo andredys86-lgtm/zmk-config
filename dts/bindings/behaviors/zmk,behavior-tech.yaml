@@ -1,0 +1,5 @@
+description: Technical calculators key behavior
+
+compatible: "zmk,behavior-tech"
+
+include: one_param.yaml

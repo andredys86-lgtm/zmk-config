@@ -14,6 +14,7 @@ LOG_MODULE_DECLARE(zmk, CONFIG_ZMK_LOG_LEVEL);
 #include <zmk/activity.h>
 #include "calc.h"
 #include "prog.h"
+#include "tech_screen.h"
 
 #define BAR_W 20
 #define CALC_LAYER 1
@@ -814,6 +815,7 @@ static void apply_mode(int mode) {
     }
 
     bp_show(mode == BT_LAYER);
+    tech_screen_show(mode == TECH_LAYER);
 
     int pgi = prog_layer_index(mode);
     pg_base = (pgi >= 0) ? pgi * PROG_PAGE : 0;
@@ -859,6 +861,11 @@ static void refresh_cb(lv_timer_t *timer) {
 
     if (mode == MENU_LAYER) {
         menu_refresh();
+        return;
+    }
+
+    if (mode == TECH_LAYER) {
+        tech_screen_refresh();
         return;
     }
 
@@ -961,6 +968,7 @@ lv_obj_t *zmk_display_status_screen() {
     build_prog_grid(screen);
     build_bt_screen(screen);
     build_pg_msg(screen);
+    tech_screen_build(screen);
 
     refresh_cb(NULL);
     lv_timer_create(refresh_cb, 100, NULL);

@@ -73,6 +73,25 @@
             bindings = <&to>, <&none>;
         };
 
+        tech: tech {
+            compatible = "zmk,behavior-tech";
+            #binding-cells = <1>;
+            display-name = "Tech";
+        };
+
+        ht_tech: ht_tech {
+            compatible = "zmk,behavior-hold-tap";
+            #binding-cells = <2>;
+            flavor = "tap-preferred";
+            tapping-term-ms = <600>;
+            bindings = <&tech>, <&tech>;
+        };
+
+        enc_tech: enc_tech {
+            compatible = "zmk,behavior-sensor-rotate";
+            #sensor-binding-cells = <0>;
+            bindings = <&tech 17>, <&tech 18>;
+        };
         enc_none: enc_none {
             compatible = "zmk,behavior-sensor-rotate";
             #sensor-binding-cells = <0>;
@@ -127,7 +146,7 @@
                 &kp KP_N4  &kp KP_N5        &kp KP_N6   &kp KP_MINUS
                 &kp KP_N1  &kp KP_N2        &kp KP_N3   &kp KP_PLUS
                 &kp KP_MULTIPLY  &kp KP_N0  &kp KP_DOT  &kp KP_ENTER
-                &ht_l0 4 KP_NUMLOCK
+                &ht_l0 7 KP_NUMLOCK
             >;
 
             sensor-bindings = <&enc_l0>;
@@ -203,6 +222,17 @@
             >;
 
             sensor-bindings = <&enc_pg>;
+        };
+        tech_layer {
+            bindings = <
+                &tech 7  &tech 8  &tech 9  &tech 11
+                &tech 4  &tech 5  &tech 6  &tech 12
+                &tech 1  &tech 2  &tech 3  &none
+                &none    &tech 0  &tech 10 &none
+                &ht_tech 20 19
+            >;
+
+            sensor-bindings = <&enc_tech>;
         };
     };
 };

@@ -20,8 +20,8 @@
 #define G1_NUM_END 52
 #define G1_UNIT_X 55
 #define G2_LBL_X 80
-#define G2_NUM_END_L 112
-#define G2_NUM_END 104
+#define G2_NUM_END_L 124
+#define G2_NUM_END 108
 #define NUM_W 44
 
 struct tech_ui_line {
@@ -148,10 +148,10 @@ static void apply(const struct tech_view *v) {
             put(u->lbl, font, col, LBL_X, y, 24, L->label);
             put(u->num, font, col, G1_NUM_END - NUM_W, y, NUM_W, L->num);
             put(u->unit, font, col, G1_UNIT_X, y, 24, L->unit);
-            bool has_l2 = (L->label2[0] != '\0');
+            /* second group sits at the right edge: value and unit, or one text */
+            int e2 = (L->unit2[0] != '\0') ? G2_NUM_END : G2_NUM_END_L;
             put(u->lbl2, font, col, G2_LBL_X, y, 24, L->label2);
-            int e2 = has_l2 ? G2_NUM_END_L : G2_NUM_END;
-            put(u->num2, font, col, e2 - NUM_W, y, NUM_W, L->num2);
+            put(u->num2, font, col, e2 - 60, y, 60, L->num2);
             put(u->unit2, font, col, e2 + 3, y, 12, L->unit2);
         } else {
             put(u->lbl, font, col, LBL_X, y, LBL_W, L->label);

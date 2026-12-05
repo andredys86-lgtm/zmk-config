@@ -1313,8 +1313,9 @@ static void rows_lines(struct tech_view *v) {
         if (outs[0].ok) {
             fmt_num(outs[0].val, L->num, sizeof(L->num));
             snprintf(L->unit, sizeof(L->unit), "mm2");
-            snprintf(L->label2, sizeof(L->label2), "AWG");
-            awg_text(outs[1].val, L->num2, sizeof(L->num2));
+            char awg[8];
+            awg_text(outs[1].val, awg, sizeof(awg));
+            snprintf(L->num2, sizeof(L->num2), "AWG %s", awg);
         } else {
             snprintf(L->num, sizeof(L->num), "%s", outs[0].err ? outs[0].err : "-");
         }
